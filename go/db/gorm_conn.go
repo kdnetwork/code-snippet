@@ -54,7 +54,12 @@ type GormDBCtx struct {
 	tlsOption string
 
 	// timeout
-	dialTimeout        *time.Duration
+	dialTimeout *time.Duration
+
+	// conn
+	maxOpenConns int
+
+	// to remove
 	NumLeakedGoroutine atomic.Int64
 }
 
@@ -98,6 +103,15 @@ func (ctx *GormDBCtx) SetCertPool(pool *x509.CertPool) *GormDBCtx {
 func (ctx *GormDBCtx) SetDialTimeout(timeout *time.Duration) *GormDBCtx {
 	if timeout != nil && timeout.Seconds() >= 0 {
 		ctx.dialTimeout = timeout
+	}
+
+	return ctx
+}
+
+// mysql/postgresql
+func (ctx *GormDBCtx) SetMaxOpenConns(conns int) *GormDBCtx {
+	if conns >= 0 {
+		ctx.maxOpenConns = conns
 	}
 
 	return ctx
@@ -302,51 +316,13 @@ func (ctx *GormDBCtx) ConnectToMySQL(username string, password string, host stri
 		}
 	}
 
-	var dbHandle *gorm.DB
-	var err error
-
 	if ctx.dialTimeout != nil {
 		dsn.Timeout = *ctx.dialTimeout
-
-		type result struct {
-			db  *gorm.DB
-			err error
-		}
-		resChan := make(chan result, 1)
-
-		go func() {
-			// unable to prevent leaking goroutines... when timeout
-			// FYI-> https://github.com/0xERR0R/blocky/issues/1585
-			// -> https://github.com/go-gorm/gorm/issues/6791
-			// -> https://github.com/go-gorm/gorm/issues/5599
-			ctx.NumLeakedGoroutine.Add(1)
-			defer ctx.NumLeakedGoroutine.Add(-1)
-
-			db, err := gorm.Open(gorm_mysql_driver.New(gorm_mysql_driver.Config{
-				DSNConfig: dsn,
-			}), &gorm.Config{Logger: ctx.Logger()})
-			resChan <- result{db, err}
-		}()
-
-		timeoutCtx, cancel := context.WithTimeout(context.Background(), *ctx.dialTimeout)
-		defer cancel()
-
-		select {
-		case <-timeoutCtx.Done():
-			err = errors.New("database connection timeout")
-			slog.Error(ctx.ServicePrefix, "dbmode", ctx.DBMode, "method", "connect", "err", err)
-			return err
-		case res := <-resChan:
-			if res.err != nil {
-				return res.err
-			}
-			dbHandle = res.db
-		}
-	} else {
-		dbHandle, err = gorm.Open(gorm_mysql_driver.New(gorm_mysql_driver.Config{
-			DSNConfig: dsn,
-		}), &gorm.Config{Logger: ctx.Logger()})
 	}
+
+	dbHandle, err := gorm.Open(gorm_mysql_driver.New(gorm_mysql_driver.Config{
+		DSNConfig: dsn,
+	}), &gorm.Config{Logger: ctx.Logger()})
 
 	if err != nil {
 		slog.Error(ctx.ServicePrefix, "dbmode", ctx.DBMode, "method", "open", "err", err)
@@ -354,6 +330,29 @@ func (ctx *GormDBCtx) ConnectToMySQL(username string, password string, host stri
 	}
 
 	slog.Info(ctx.ServicePrefix, "dbmode", ctx.DBMode, "status", "connected")
+
+	sqlDB, err := dbHandle.DB()
+	if err != nil {
+		return err
+	}
+
+	if ctx.maxOpenConns > 0 {
+		sqlDB.SetMaxOpenConns(ctx.maxOpenConns)
+		sqlDB.SetMaxIdleConns(ctx.maxOpenConns / 5)
+		// sqlDB.SetConnMaxLifetime(30 * time.Minute)
+		sqlDB.SetConnMaxIdleTime(5 * time.Minute)
+	}
+
+	// conn test
+	if ctx.dialTimeout != nil {
+		pingCtx, cancel := context.WithTimeout(context.Background(), *ctx.dialTimeout)
+		defer cancel()
+
+		if err := sqlDB.PingContext(pingCtx); err != nil {
+			_ = sqlDB.Close()
+			return err
+		}
+	}
 
 	ctx.R = dbHandle
 	ctx.W = dbHandle
@@ -411,6 +410,28 @@ func (ctx *GormDBCtx) ConnectToPostgreSQL(username string, password string, host
 	}
 
 	slog.Info(ctx.ServicePrefix, "dbmode", ctx.DBMode, "status", "connected")
+
+	sqlDB, err := dbHandle.DB()
+	if err != nil {
+		return err
+	}
+
+	if ctx.maxOpenConns > 0 {
+		sqlDB.SetMaxOpenConns(ctx.maxOpenConns)
+		sqlDB.SetMaxIdleConns(ctx.maxOpenConns / 5)
+		// sqlDB.SetConnMaxLifetime(30 * time.Minute)
+		sqlDB.SetConnMaxIdleTime(5 * time.Minute)
+	}
+
+	if ctx.dialTimeout != nil {
+		pingCtx, cancel := context.WithTimeout(context.Background(), *ctx.dialTimeout)
+		defer cancel()
+
+		if err := sqlDB.PingContext(pingCtx); err != nil {
+			_ = sqlDB.Close()
+			return err
+		}
+	}
 
 	ctx.R = dbHandle
 	ctx.W = dbHandle
